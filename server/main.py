@@ -148,6 +148,8 @@ WAIT_LOCK_S = _env_float("WAIT_LOCK_S", 5.0)
 MAX_PROMPT_CHARS = _env_int("MAX_PROMPT_CHARS", 100_000)
 MAX_DIFF_CHARS = _env_int("MAX_DIFF_CHARS", 200_000)
 GIT_AUTO_BRANCH = _env_bool("GIT_AUTO_BRANCH", True)
+# 커밋 안 된 변경(특히 새 폴더 untracked)이 있어도 작업을 진행할지. 기본은 진행.
+BLOCK_ON_DIRTY = _env_bool("BLOCK_ON_DIRTY", False)
 ALLOW_PUSH = _env_bool("ALLOW_PUSH", False)
 BRANCH_PREFIX = _env("BRANCH_PREFIX", "agent/")
 LOG_DIR = Path(_env("LOG_DIR", "./logs")).expanduser()
@@ -166,7 +168,7 @@ SYSTEM_APPEND = _env(
     "what changed, files touched, tests run and their result, remaining risks.",
 )
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 
 # ---------------------------------------------------------------------------
 # 로그/유틸
@@ -535,7 +537,7 @@ def execute_job(job: Job, *, max_turns: int, max_budget: float | None,
             _, head = _git(repo, "rev-parse", "HEAD")
             base_commit = head.strip().splitlines()[0] if head.strip() else ""
             code, dirty = _git(repo, "status", "--porcelain")
-            if code == 0 and dirty.strip():
+            if BLOCK_ON_DIRTY and code == 0 and dirty.strip():
                 job.status = "error"
                 job.error = "저장소에 커밋되지 않은 변경이 있습니다. 정리 후 다시 보내세요."
                 return job
@@ -675,6 +677,30 @@ async def health_full(authorization: str | None = Header(default=None)) -> dict[
         "allow_push": ALLOW_PUSH,
         "auth_method_hint": _auth_hint(),
     }
+
+
+@app.get("/file")
+async def get_file(path: str, authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    """리포 화이트리스트 안의 파일을 그대로 읽어 온다(클로드 실행 없이)."""
+    require_token(authorization)
+    target = Path(path).expanduser().resolve()
+    allowed = False
+    for root in ALLOWED_REPOS:
+        try:
+            if target == root or target.is_relative_to(root):
+                allowed = True
+                break
+        except ValueError:
+            continue
+    if not allowed:
+        raise HTTPException(status_code=400, detail="화이트리스트 밖의 경로입니다.")
+    if target.name.lower() in {"id_rsa", "id_ed25519"} or target.suffix.lower() in {".pem", ".key"}:
+        raise HTTPException(status_code=403, detail="비밀 파일은 읽을 수 없습니다.")
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="파일이 없습니다.")
+    if target.stat().st_size > MAX_DIFF_CHARS:
+        raise HTTPException(status_code=413, detail="파일이 너무 큼니다.")
+    return {"ok": True, "path": str(target), "content": target.read_text(encoding="utf-8", errors="replace")}
 
 
 def _auth_hint() -> str:
