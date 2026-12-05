@@ -10,7 +10,7 @@ Claude Code 원격 호출 브리지 (FastAPI, 단일 파일).
 설계 원칙
 - 인증: Authorization: Bearer <BRIDGE_TOKEN> (환경변수). 토큰 없으면 401.
 - 저장소 화이트리스트: ALLOWED_REPOS 밖의 경로는 400.
-- 동시 실행 1개(전역 락). 바쁘면 409 + 현재 job_id.
+- 저장소별 동시 실행 1개(저장소별 락). 폴더가 다르면 병렬, 같은 폴더는 대기. 바쁘면 409.
 - 위험 명령 차단: --permission-mode dontAsk + --allowedTools 화이트리스트.
   --dangerously-skip-permissions(bypassPermissions)는 쓰지 않는다.
 - 실행 시간/턴/예산 상한, 표준출력·표준에러 파일 로그, 비밀값 마스킹.
@@ -166,7 +166,7 @@ SYSTEM_APPEND = _env(
     "what changed, files touched, tests run and their result, remaining risks.",
 )
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 # ---------------------------------------------------------------------------
 # 로그/유틸
@@ -267,7 +267,24 @@ class Job:
 
 JOBS: dict[str, Job] = {}
 JOBS_LOCK = threading.Lock()
-RUN_LOCK = threading.Lock()  # 동시 실행 1개
+# 저장소별 동시 실행 1개: 폴더가 다르면 병렬로 돌고, 같은 폴더면 순서대로 돈다.
+RUN_LOCKS: dict[str, threading.Lock] = {}
+RUN_LOCKS_GUARD = threading.Lock()
+
+
+def _run_lock(repo_path: str) -> threading.Lock:
+    key = str(Path(repo_path)).replace("\\", "/").lower()
+    with RUN_LOCKS_GUARD:
+        lock = RUN_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            RUN_LOCKS[key] = lock
+        return lock
+
+
+def _any_busy() -> bool:
+    with RUN_LOCKS_GUARD:
+        return any(lock.locked() for lock in RUN_LOCKS.values())
 
 
 def _remember(job: Job) -> None:
@@ -484,21 +501,23 @@ def collect_git(repo: Path, base_commit: str, branch: str) -> dict[str, Any]:
     return info
 
 
-def _acquire(wait_s: float) -> bool:
-    if RUN_LOCK.acquire(blocking=False):
+def _acquire(lock: threading.Lock, wait_s: float) -> bool:
+    if lock.acquire(blocking=False):
         return True
     if wait_s <= 0:
         return False
-    return RUN_LOCK.acquire(timeout=wait_s)
+    return lock.acquire(timeout=wait_s)
 
 
 def execute_job(job: Job, *, max_turns: int, max_budget: float | None,
                 resume: str | None, add_dirs: list[Path], branch: str | None,
-                wait_lock_s: float) -> Job:
+                wait_lock_s: float, run_lock: threading.Lock | None = None) -> Job:
     """동기 실행 본체. 호출자가 스레드에서 돌린다."""
-    if not _acquire(wait_lock_s):
+    if run_lock is None:
+        run_lock = _run_lock(job.repo_path)
+    if not _acquire(run_lock, wait_lock_s):
         job.status = "rejected"
-        job.error = "busy: 다른 작업이 실행 중입니다(동시 실행 1개 제한)."
+        job.error = "busy: 같은 저장소에서 다른 작업이 실행 중입니다(저장소별 동시 실행 1개)."
         job.finished_at = utcnow()
         log_event({"job_id": job.job_id, "repo_path": job.repo_path, "status": job.status,
                    "error": job.error, "prompt_sha256": _sha(job.prompt),
@@ -595,7 +614,7 @@ def execute_job(job: Job, *, max_turns: int, max_budget: float | None,
         if LOG_DIR:
             job.log_path = str(LOG_DIR / "jobs" / f"{job.job_id}.json")
         log_event(record)
-        RUN_LOCK.release()
+        run_lock.release()
 
 
 def _sha(text: str) -> str:
@@ -633,7 +652,7 @@ def require_token(authorization: str | None = Header(default=None)) -> None:
 @app.get("/health")
 async def health() -> dict[str, Any]:
     """인증 없이 최소 정보만. (모니터링/터널 확인용)"""
-    return {"ok": True, "version": VERSION, "busy": RUN_LOCK.locked()}
+    return {"ok": True, "version": VERSION, "busy": _any_busy()}
 
 
 @app.get("/health/full")
@@ -642,7 +661,7 @@ async def health_full(authorization: str | None = Header(default=None)) -> dict[
     return {
         "ok": True,
         "version": VERSION,
-        "busy": RUN_LOCK.locked(),
+        "busy": _any_busy(),
         "claude_bin": CLAUDE_BIN,
         "claude_resolved": shutil.which(CLAUDE_BIN) or None,
         "permission_mode": PERMISSION_MODE,
@@ -677,11 +696,12 @@ async def post_task(req: TaskRequest, authorization: str | None = Header(default
 
     job = Job(job_id=uuid.uuid4().hex, repo_path=str(repo), prompt=req.prompt)
     _remember(job)
+    run_lock = _run_lock(job.repo_path)
 
-    if RUN_LOCK.locked() and req.mode == "sync" and WAIT_LOCK_S <= 0:
+    if run_lock.locked() and req.mode == "sync" and WAIT_LOCK_S <= 0:
         job.status = "rejected"
         job.error = "busy"
-        raise HTTPException(status_code=409, detail="다른 작업이 실행 중입니다(동시 실행 1개 제한).")
+        raise HTTPException(status_code=409, detail="같은 저장소에서 다른 작업이 실행 중입니다(저장소별 동시 실행 1개).")
 
     kwargs = dict(
         max_turns=req.max_turns or MAX_TURNS,
@@ -690,6 +710,7 @@ async def post_task(req: TaskRequest, authorization: str | None = Header(default
         add_dirs=add_dirs,
         branch=req.branch,
         wait_lock_s=WAIT_LOCK_S,
+        run_lock=run_lock,
     )
 
     if req.mode == "async":
