@@ -1,0 +1,20 @@
+# 비밀/로컬 환경
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# 로그/에디터/OS
+logs/
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
